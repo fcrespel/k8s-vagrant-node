@@ -119,7 +119,7 @@ if [ "$K8S_NODE_ROLE" = "master" ]; then
 	## Configure kubectl/labels/taints
 	mkdir -p /root/.kube
 	cp -f /etc/kubernetes/admin.conf /root/.kube/config
-	kubectl wait --for=condition=Ready nodes --all --timeout=5m
+	while ! kubectl wait --for=condition=Ready nodes --all --timeout=5m; do sleep 5; done
 	kubectl taint nodes --all node-role.kubernetes.io/master- || true
 	kubectl taint nodes --all node-role.kubernetes.io/control-plane- || true
 	kubectl label nodes $K8S_NODE_NAME $K8S_NODE_LABELS || true
