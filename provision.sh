@@ -119,13 +119,17 @@ if [ "$K8S_NODE_ROLE" = "master" ]; then
 	## Configure kubectl/labels/taints
 	mkdir -p /root/.kube
 	cp -f /etc/kubernetes/admin.conf /root/.kube/config
+	kubectl wait --for=condition=Ready nodes --all --timeout=5m
 	kubectl taint nodes --all node-role.kubernetes.io/master- || true
 	kubectl taint nodes --all node-role.kubernetes.io/control-plane- || true
 	kubectl label nodes $K8S_NODE_NAME $K8S_NODE_LABELS || true
 
 	## Install Calico
 	echo "=== Installing Calico ==="
-	cat > calico.yaml <<-EOF
+	helm repo add projectcalico https://projectcalico.docs.tigera.io/charts
+	helm repo update projectcalico
+	helm template calico-crds projectcalico/crd.projectcalico.org.v1 --version $CALICO_VERSION | kubectl apply --server-side --force-conflicts -f -
+	cat <<-EOF | helm upgrade calico projectcalico/tigera-operator --install --version $CALICO_VERSION --namespace tigera-operator --create-namespace --wait -f -
 	installation:
 	  calicoNetwork:
 	    ipPools:
@@ -138,10 +142,6 @@ if [ "$K8S_NODE_ROLE" = "master" ]; then
 	      firstFound: false
 	      interface: $K8S_NODE_INTERFACE
 	EOF
-	helm repo add projectcalico https://projectcalico.docs.tigera.io/charts
-	helm repo update projectcalico
-	helm upgrade calico projectcalico/tigera-operator --install --version $CALICO_VERSION --namespace tigera-operator --create-namespace -f calico.yaml
-	rm -f calico.yaml
 
 	## Configure Calico
 	echo "=== Configuring Calico ==="
@@ -159,32 +159,11 @@ if [ "$K8S_NODE_ROLE" = "master" ]; then
 	while ! calicoctl get kubecontrollersconfiguration default >/dev/null; do sleep 5; done
 	calicoctl patch kubecontrollersconfiguration default -p '{"spec":{"controllers":{"node":{"hostEndpoint":{"autoCreate":"Enabled"}}}}}'
 
-	## Install Ingress Nginx
-	echo "=== Installing Ingress Nginx ==="
-	cat > ingress-nginx.yaml <<-EOF
-	controller:
-	  image:
-	    digest:
-	  config:
-	    proxy-body-size: 100m
-	  kind: DaemonSet
-	  nodeSelector:
-	    server-role-web: 'true'
-	  service:
-	    externalTrafficPolicy: Local
-	    type: NodePort
-	    nodePorts:
-	      http: 30080
-	      https: 30443
-	EOF
-	helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx/
-	helm repo update ingress-nginx
-	helm upgrade ingress-nginx ingress-nginx/ingress-nginx --install --version $INGRESS_NGINX_VERSION --namespace ingress-nginx --create-namespace -f ingress-nginx.yaml
-	rm -f ingress-nginx.yaml
-
 	## Install OpenEBS
 	echo "=== Installing OpenEBS ==="
-	cat > openebs.yaml <<-EOF
+	helm repo add openebs https://openebs.github.io/openebs
+	helm repo update openebs
+	cat <<-EOF | helm upgrade openebs openebs/openebs --install --version $OPENEBS_VERSION --namespace openebs --create-namespace --wait -f -
     localpv-provisioner:
       hostpathClass:
         isDefaultClass: true
@@ -202,10 +181,182 @@ if [ "$K8S_NODE_ROLE" = "master" ]; then
     alloy:
       enabled: false
 	EOF
-	helm repo add openebs https://openebs.github.io/openebs
-	helm repo update openebs
-	helm upgrade openebs openebs/openebs --install --version $OPENEBS_VERSION --namespace openebs --create-namespace -f openebs.yaml
-	rm -f openebs.yaml
+
+	## Install Gateway API
+	echo "=== Installing Gateway API ==="
+	kubectl apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v$GWAPI_VERSION/standard-install.yaml
+
+	## Install cert-manager
+	echo "=== Installing cert-manager ==="
+	cat <<-EOF | helm upgrade cert-manager oci://quay.io/jetstack/charts/cert-manager --install --version "v$CERTMANAGER_VERSION" --namespace cert-manager --create-namespace --wait -f -
+	config:
+	  gatewayAPI:
+	    enabled: true
+	    enableListenerSet: true
+	  featureGates:
+	    ListenerSets: true
+	crds:
+	  enabled: true
+	nodeSelector:
+	  server-role-web: 'true'
+	EOF
+	cat <<-EOF | kubectl apply -f -
+	apiVersion: cert-manager.io/v1
+	kind: ClusterIssuer
+	metadata:
+	  name: selfsigned
+	spec:
+	  selfSigned: {}
+	EOF
+
+	## Install Ingress Nginx
+	echo "=== Installing Ingress Nginx ==="
+	helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx/
+	helm repo update ingress-nginx
+	cat <<-EOF | helm upgrade ingress-nginx ingress-nginx/ingress-nginx --install --version $INGRESS_NGINX_VERSION --namespace ingress-nginx --create-namespace --wait -f -
+	controller:
+	  config:
+	    allow-snippet-annotations: "true"
+	    annotations-risk-level: Critical
+	    client-body-timeout: "300"
+	    proxy-body-size: 100m
+	  image:
+	    digest:
+	  ingressClassResource:
+	    default: true
+	  kind: DaemonSet
+	  nodeSelector:
+	    server-role-web: 'true'
+	  service:
+	    externalTrafficPolicy: Local
+	    type: NodePort
+	    nodePorts:
+	      http: 30080
+	      https: 30443
+	  watchIngressWithoutClass: true
+	EOF
+
+	## Install agentgateway
+	echo "=== Installing agentgateway ==="
+	helm upgrade agentgateway-crds oci://cr.agentgateway.dev/charts/agentgateway-crds --install --version "v$AGENTGATEWAY_VERSION" --namespace agentgateway-system --create-namespace
+	helm upgrade agentgateway oci://cr.agentgateway.dev/charts/agentgateway --install --version "v$AGENTGATEWAY_VERSION" --namespace agentgateway-system --wait
+	kubectl apply --server-side -f - <<-EOF
+	apiVersion: agentgateway.dev/v1alpha1
+	kind: AgentgatewayParameters
+	metadata:
+	  name: agentgateway-proxy
+	  namespace: agentgateway-system
+	spec:
+	  workload:
+	    kind: DaemonSet
+	  daemonSet:
+	    spec:
+	      updateStrategy:
+	        type: RollingUpdate
+	      template:
+	        spec:
+	          nodeSelector:
+	            server-role-web: "true"
+	  service:
+	    spec:
+	      externalIPs: ["$K8S_MASTER_IP"]
+	      externalTrafficPolicy: Local
+	      type: ClusterIP
+	EOF
+	kubectl apply --server-side -f - <<-EOF
+	apiVersion: gateway.networking.k8s.io/v1
+	kind: Gateway
+	metadata:
+	  name: agentgateway-proxy
+	  namespace: agentgateway-system
+	  annotations:
+	    cert-manager.io/cluster-issuer: selfsigned
+	spec:
+	  gatewayClassName: agentgateway
+	  infrastructure:
+	    parametersRef:
+	      name: agentgateway-proxy
+	      group: agentgateway.dev
+	      kind: AgentgatewayParameters
+	  allowedListeners:
+	    namespaces:
+	      from: All
+	  listeners:
+	  - name: http
+	    protocol: HTTP
+	    port: 80
+	EOF
+	kubectl apply -f - <<-EOF
+	apiVersion: gateway.networking.k8s.io/v1
+	kind: ListenerSet
+	metadata:
+	  name: local
+	  namespace: agentgateway-system
+	spec:
+	  parentRef:
+	    name: agentgateway-proxy
+	    kind: Gateway
+	    group: gateway.networking.k8s.io
+	  listeners:
+	  - name: https
+	    protocol: HTTPS
+	    port: 443
+	    hostname: "*.local"
+	    tls:
+	      certificateRefs:
+	      - kind: Secret
+	        group: ""
+	        name: wildcard-local-tls
+	    allowedRoutes:
+	      namespaces:
+	        from: All
+	EOF
+	kubectl apply -f - <<-EOF
+	apiVersion: gateway.networking.k8s.io/v1
+	kind: HTTPRoute
+	metadata:
+	  name: redirect-http-to-https
+	  namespace: agentgateway-system
+	spec:
+	  parentRefs:
+	  - name: agentgateway-proxy
+	    kind: Gateway
+	    sectionName: http
+	  rules:
+	  - filters:
+	    - type: RequestRedirect
+	      requestRedirect:
+	        scheme: https
+	        statusCode: 308
+	EOF
+	kubectl apply -f - <<-EOF
+	apiVersion: agentgateway.dev/v1alpha1
+	kind: AgentgatewayPolicy
+	metadata:
+	  name: agentgateway-proxy
+	  namespace: agentgateway-system
+	spec:
+	  targetRefs:
+	  - group: gateway.networking.k8s.io
+	    kind: Gateway
+	    name: agentgateway-proxy
+	  traffic:
+	    transformation:
+	      request:
+	        set:
+	        - name: X-Forwarded-For
+	          value: source.address
+	        - name: X-Forwarded-Proto
+	          value: request.scheme
+	        - name: X-Forwarded-Scheme
+	          value: request.scheme
+	        - name: X-Forwarded-Host
+	          value: request.host
+	        - name: X-Forwarded-Port
+	          value: string(destination.port)
+	        - name: X-Real-IP
+	          value: source.address
+	EOF
 
 elif [ "$K8S_NODE_ROLE" = "worker" ]; then
 	## Worker
